@@ -4,6 +4,7 @@ import requests
 import pandas as pd
 from datetime import datetime, timedelta, timezone, date
 
+# 备用域名列表
 DOMAINS_TODAY = [
     "https://apphwhq.longhuvip.com/w1/api/index.php",
     "https://apphq.longhuvip.com/w1/api/index.php",
@@ -20,9 +21,6 @@ COMMON_HEADERS = {
     "Content-Type": "application/x-www-form-urlencoded",
     "Accept": "application/json, text/plain, */*",
 }
-
-# 依次尝试的 ZSType（7原为板块强度，6/0作备用排查）
-ZSTYPES_TO_TRY = ["7", "6", "0"]
 
 
 def china_now():
@@ -53,89 +51,85 @@ def _parse_rows(all_rows, date_str):
 def fetch_strength(date_str: str, page_size: int = 200):
     """
     返回 (DataFrame, debug_logs)
-    已移除概念板块代码前缀过滤，接口返回什么就保留什么。
     """
     urls = DOMAINS_TODAY if date_str == china_today_str() else DOMAINS_HIST
     debug_logs = []
+    all_rows = []
 
     for url in urls:
-        for zstype in ZSTYPES_TO_TRY:
-            all_rows = []
-            index = 0
-            url_failed = False
+        all_rows = []
+        index = 0
+        url_failed = False
 
-            while True:
-                payload = {
-                    "a": "RealRankingInfo",
-                    "c": "ZhiShuRanking",
-                    "Date": date_str,
-                    "Type": "1",
-                    "Order": "1",
-                    "ZSType": zstype,
-                    "Index": str(index),
-                    "st": str(page_size),
-                    "apiv": "w42",
-                    "PhoneOSNew": "1",
-                }
-                try:
-                    r = requests.post(
-                        url,
-                        data=payload,
-                        headers=COMMON_HEADERS,
-                        timeout=8,
-                    )
-                    text_preview = (r.text or "")[:300]
-                    try:
-                        data_preview = r.json()
-                        count_val = data_preview.get("Count", None)
-                        errcode_val = data_preview.get("errcode", None)
-                    except Exception:
-                        count_val = None
-                        errcode_val = None
+        while True:
+            payload = {
+                "a": "RealRankingInfo",
+                "c": "ZhiShuRanking",
+                "Date": date_str,
+                "Type": "1",
+                "Order": "1",
+                "ZSType": "7",
+                "Index": str(index),
+                "st": str(page_size),
+                "apiv": "w42",
+                "PhoneOSNew": "1",
+            }
+            try:
+                r = requests.post(
+                    url,
+                    data=payload,
+                    headers=COMMON_HEADERS,
+                    timeout=8,
+                )
+                text_preview = (r.text or "")[:300]
+                debug_logs.append({
+                    "url": url,
+                    "date": date_str,
+                    "index": index,
+                    "status": r.status_code,
+                    "resp_preview": text_preview,
+                })
+                r.raise_for_status()
+                data = r.json()
+            except Exception as e:
+                debug_logs.append({
+                    "url": url,
+                    "date": date_str,
+                    "index": index,
+                    "status": "EXCEPTION",
+                    "resp_preview": str(e),
+                })
+                url_failed = True
+                break
 
-                    debug_logs.append({
-                        "url": url,
-                        "date": date_str,
-                        "zstype": zstype,
-                        "index": index,
-                        "status": r.status_code,
-                        "count": count_val,
-                        "errcode": errcode_val,
-                        "resp_preview": text_preview,
-                    })
-                    r.raise_for_status()
-                    data = r.json()
-                except Exception as e:
-                    debug_logs.append({
-                        "url": url,
-                        "date": date_str,
-                        "zstype": zstype,
-                        "index": index,
-                        "status": "EXCEPTION",
-                        "count": None,
-                        "errcode": None,
-                        "resp_preview": str(e),
-                    })
-                    url_failed = True
-                    break
+            rows = data.get("list", [])
+            if not rows:
+                break
 
-                rows = data.get("list", [])
-                if not rows:
-                    break
+            all_rows.extend(rows)
+            if len(rows) < page_size:
+                break
+            index += page_size
 
-                all_rows.extend(rows)
-                if len(rows) < page_size:
-                    break
-                index += page_size
+        if all_rows and not url_failed:
+            break
 
-            # 拿到任意数据就直接返回（不再做 8010-8018 前缀过滤）
-            if all_rows and not url_failed:
-                return _parse_rows(all_rows, date_str), debug_logs
+    if not all_rows:
+        return pd.DataFrame(columns=["code", "name", "strength", "date"]), debug_logs
 
-    return pd.DataFrame(columns=["code", "name", "strength", "date"]), debug_logs
+    concept_prefixes = tuple("8010 8011 8012 8013 8014 8015 8016 8017 8018".split())
+    concept_rows = [r for r in all_rows if len(r) > 0 and str(r[0]).startswith(concept_prefixes)]
+    if not concept_rows:
+        concept_rows = all_rows
+
+    return _parse_rows(concept_rows, date_str), debug_logs
 
 
 def probe_trade_date(date_str: str) -> str:
+    """
+    判断某日期是否是可获取强度数据的交易日：
+    返回 'traded' / 'no_data' / 'network_error'
+    """
     df, logs = fetch_strength(date_str)
     if not df.empty:
         return "traded"
@@ -151,15 +145,19 @@ def probe_trade_date(date_str: str) -> str:
 
 @st.cache_data(ttl=300, show_spinner=False)
 def get_latest_trade_pair():
+    """
+    自动定位最近两个有效成交日：(基准日, 前一个成交日)
+    自动跳过周末、节假日、以及盘中尚未生成数据的日期
+    """
     cur = china_now().date()
-    while cur.weekday() >= 5:
+    while cur.weekday() >= 5:  # 先跳过周末
         cur -= timedelta(days=1)
 
     found = []
     network_errors = 0
     check = cur
 
-    for _ in range(25):
+    for _ in range(25):  # 最多回溯 25 个工作日左右，覆盖长假
         if check.weekday() < 5:
             d_str = check.strftime("%Y-%m-%d")
             status = probe_trade_date(d_str)
@@ -172,9 +170,9 @@ def get_latest_trade_pair():
             elif status == "network_error":
                 network_errors += 1
                 if network_errors >= 3:
-                    break
+                    break  # 接口不可达时提前终止，避免长时间卡死
             else:
-                network_errors = 0
+                network_errors = 0  # 接口正常但当天无数据（节假日/非交易时段）
 
         check -= timedelta(days=1)
 
@@ -191,6 +189,7 @@ def get_latest_trade_pair():
 
 @st.cache_data(ttl=300, show_spinner=False)
 def find_previous_trade_date(base_date_str: str) -> date:
+    """给定基准日，向前寻找最近一个有效成交日作为对比日"""
     cur = datetime.strptime(base_date_str, "%Y-%m-%d").date() - timedelta(days=1)
     network_errors = 0
 
@@ -213,6 +212,7 @@ def find_previous_trade_date(base_date_str: str) -> date:
 
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_5d_strength(base_date_str: str):
+    """从基准日往前取 5 个有效交易日，累计日内强度作为 5 日区间强度"""
     days = []
     cur = datetime.strptime(base_date_str, "%Y-%m-%d").date()
     network_errors = 0
@@ -257,8 +257,9 @@ def fetch_5d_strength(base_date_str: str):
 
 # ---------- 页面 ----------
 st.set_page_config(page_title="开盘啦强度差值排名", layout="wide")
-st.title("开盘啦板块强度差值 · 已移除前缀过滤")
+st.title("开盘啦概念板块 · 任意日期强度差值 & 重点标记")
 
+# 首次加载自动定位最近成交日
 if "base_date" not in st.session_state or "prev_date" not in st.session_state:
     with st.spinner("正在自动定位最近成交日…"):
         latest_base, latest_prev = get_latest_trade_pair()
@@ -307,7 +308,7 @@ if st.button("计算差值排名与重点标记", type="primary"):
         df_5d = fetch_5d_strength(date_base)
 
     if df_base.empty or df_prev.empty:
-        st.error("数据拉取为空：已移除前缀过滤，请展开下方日志看 Count/errcode/ZSType 情况。")
+        st.error("数据拉取为空：请检查所选日期是否为交易日、接口是否返回错误，下面展开查看调试信息。")
         with st.expander("查看接口调试信息（排查为什么拉取为空）", expanded=True):
             st.write("基准日请求日志：")
             st.json(logs_base)
@@ -351,6 +352,7 @@ if st.button("计算差值排名与重点标记", type="primary"):
 
     merged["diff"] = merged["strength_base"] - merged["strength_prev"]
 
+    # 重点条件
     cond1 = (merged["rank_today"] <= 8) & (merged["strength_base"] > 1500)
     cond2 = (merged["strength_5d"] > 5000) & (merged["rank_5d"] <= 10)
     cond3 = (merged["diff"] > 1000) & (merged["diff"] < 6500)
@@ -386,7 +388,7 @@ if st.button("计算差值排名与重点标记", type="primary"):
     else:
         st.info("当前没有同时满足所有重点条件的板块。")
 
-    st.subheader("全部板块差值排名（重点行已高亮）")
+    st.subheader("全部概念板块差值排名（重点行已高亮）")
 
     def highlight_focus(row):
         if row["重点标记"] == "⭐ 重点":
@@ -408,10 +410,9 @@ if st.button("计算差值排名与重点标记", type="primary"):
     st.dataframe(styled_df, use_container_width=True)
 
     with st.expander("接口请求日志（正常时可忽略）"):
-        st.json(logs_base[-5:] + logs_prev[-5:])
+        st.json(logs_base[-3:] + logs_prev[-3:])
 
     st.caption(
-        "差值 = 基准日强度 − 对比日强度；"
-        "5日区间强度 = 基准日及前4个有效交易日强度累计值；"
-        "当前版本已移除 8010–8018 前缀过滤。"
+        "差值 = 基准日日内强度 − 对比日日内强度；"
+        "5日区间强度 = 基准日及前4个有效交易日日内强度累计值。"
     )
