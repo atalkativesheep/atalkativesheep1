@@ -1,2 +1,2 @@
-pip install streamlit requests pandas
+import streamlit as st
 streamlit run app.py
