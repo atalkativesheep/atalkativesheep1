@@ -5,19 +5,29 @@ import requests
 from datetime import datetime, timedelta
 
 st.set_page_config(page_title="开盘啦强度双表独立筛选", layout="wide")
-st.title("📊 开盘啦概念板块强度筛选（日内前10 + 5日区间前10）")
+st.title("📊 开盘啦概念板块强度筛选（日内前10 + 5日区间前10 独立版）")
 
 # ==================== 接口配置 ====================
+# 单日日内强度接口域名
 DOMAINS = [
     "https://apphwhq.longhuvip.com/w1/api/index.php",
     "https://apphis.longhuvip.com/w1/api/index.php",
     "https://apphq.longhuvip.com/w1/api/index.php",
+    "https://apphwshhq.longhuvip.com/w1/api/index.php",
 ]
 
-# 关键修复：必须使用 Dalvik 格式的 User-Agent，apiv 升级为 w44
+# 区间强度接口域名
+INTERVAL_DOMAINS = [
+    "https://apphwshhq.longhuvip.com/w1/api/index.php",
+    "https://apphwhq.longhuvip.com/w1/api/index.php",
+    "https://apphq.longhuvip.com/w1/api/index.php",
+    "https://apphis.longhuvip.com/w1/api/index.php",
+]
+
 COMMON_HEADERS = {
-    "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 12; ALN-AL00 Build/W528JS)",
+    "User-Agent": "lhb/5.17.5 (Android_12; Xiaomi; 2201123C; 5.17.5)",
     "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+    "Accept-Encoding": "gzip, deflate",
     "Connection": "Keep-Alive",
 }
 
@@ -25,8 +35,8 @@ def _to_float(val):
     try:
         if val is None or (isinstance(val, float) and np.isnan(val)):
             return np.nan
-        s = str(val).strip()
-        if s in ("", "none", "None", "nan", "NaN", "null", "--"):
+        s = str(val).strip().replace(",", "")
+        if s == "" or s.lower() in ("none", "nan", "null", "--"):
             return np.nan
         return float(s)
     except Exception:
@@ -35,10 +45,10 @@ def _to_float(val):
 def _clean(val):
     return "" if val is None else str(val).strip()
 
-def _extract_list(data):
+def _extract_rows(data):
     if not isinstance(data, dict):
         return []
-    for k in ("List", "list", "data", "Data", "result", "Result"):
+    for k in ("list", "List", "data", "Data", "result", "Result"):
         v = data.get(k)
         if isinstance(v, list) and len(v) > 0:
             return v
@@ -46,16 +56,23 @@ def _extract_list(data):
 
 def _pad_df(df, cols, n=10):
     if df is None or df.empty:
-        return pd.DataFrame([{c: ("" if c in ("代码", "板块名称") else np.nan) for c in cols} for _ in range(n)])
+        return pd.DataFrame([
+            {c: ("" if c in ("代码", "板块名称") else np.nan) for c in cols}
+            for _ in range(n)
+        ])
     df = df.reset_index(drop=True)
     if len(df) < n:
-        extra = pd.DataFrame([{c: ("" if c in ("代码", "板块名称") else np.nan) for c in cols} for _ in range(n - len(df))])
+        extra = pd.DataFrame([
+            {c: ("" if c in ("代码", "板块名称") else np.nan) for c in cols}
+            for _ in range(n - len(df))
+        ])
         df = pd.concat([df, extra], ignore_index=True)
     return df.head(n)
 
 # ==================== 接口A：单日日内强度（ZSType=7） ====================
+# 说明：apphwhq 只保留最近几个交易日的数据；更早日期会自动走 apphis（每页20条可正常分页）
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_intraday_strength(date_str, page_size=30, max_pages=35):
+def fetch_intraday_strength(date_str, page_size=20, max_pages=20):
     all_rows = []
     for domain in DOMAINS:
         all_rows = []
@@ -71,7 +88,7 @@ def fetch_intraday_strength(date_str, page_size=30, max_pages=35):
                 "ZSType": "7",
                 "Index": str(page * page_size),
                 "st": str(page_size),
-                "apiv": "w44",
+                "apiv": "w32",
                 "PhoneOSNew": "2",
             }
             try:
@@ -83,26 +100,33 @@ def fetch_intraday_strength(date_str, page_size=30, max_pages=35):
             except Exception:
                 url_failed = True
                 break
-            rows = _extract_list(data)
+
+            rows = _extract_rows(data)
             if not rows:
                 break
+
             for r in rows:
                 if isinstance(r, (list, tuple)) and len(r) >= 3:
                     all_rows.append([_clean(r[0]), _clean(r[1]), _to_float(r[2])])
+
             if len(rows) < page_size or len(all_rows) >= 800:
                 break
             page += 1
+
         if all_rows and not url_failed:
             break
+
     if not all_rows:
         return pd.DataFrame(columns=["code", "name", "strength"])
+
     df = pd.DataFrame(all_rows, columns=["code", "name", "strength"])
-    df = df[(df["name"] != "") & df["strength"].notna()].drop_duplicates(subset=["name"])
+    df = df[(df["name"] != "") & df["strength"].notna()]
+    df = df.drop_duplicates(subset=["name"])
     return df.sort_values("strength", ascending=False).reset_index(drop=True)
 
 # ==================== 交易日探测 ====================
 def probe_valid_date(date_str):
-    df = fetch_intraday_strength(date_str, page_size=5, max_pages=1)
+    df = fetch_intraday_strength(date_str, page_size=20, max_pages=1)
     return not df.empty
 
 def get_latest_date():
@@ -126,6 +150,7 @@ def get_prev_date(base_str):
     return cur.strftime("%Y-%m-%d")
 
 def get_5d_start_date(end_str, n_days=5):
+    """从 end_str 回溯 n_days 个有效交易日（含 end_str 当天）"""
     cur = datetime.strptime(end_str, "%Y-%m-%d").date()
     count = 0
     for _ in range(30):
@@ -136,33 +161,46 @@ def get_5d_start_date(end_str, n_days=5):
                 if count == n_days:
                     return ds
         cur -= timedelta(days=1)
-    return (datetime.strptime(end_str, "%Y-%m-%d").date() - timedelta(days=n_days + 3)).strftime("%Y-%m-%d")
+    # 极端情况兜底
+    return (
+        datetime.strptime(end_str, "%Y-%m-%d").date()
+        - timedelta(days=n_days + 3)
+    ).strftime("%Y-%m-%d")
 
-# ==================== 接口B：5日区间强度（修复解析） ====================
+# ==================== 接口B：5日区间强度（正确接口） ====================
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_5d_range_strength(base_date_str, days=5):
+    """
+    正确接口：
+      a=GetInterviewsByDateZS
+      c=StockLineData
+      Type=9
+      DStart=区间起始交易日
+      DEnd=区间结束交易日
+    返回：List 子数组索引 [11] 为区间强度
+    """
     d_end = base_date_str
     d_start = get_5d_start_date(base_date_str, days)
 
-    # 关键修复：严格使用 GetInterviewsByDatePlate 接口，不走错误回退
-    page_size = 50
-    max_pages = 10
+    page_size = 20
+    max_pages = 20
 
-    for domain in DOMAINS:
+    for domain in INTERVAL_DOMAINS:
         all_rows = []
         url_failed = False
         page = 0
+
         while page < max_pages:
             payload = {
-                "a": "GetInterviewsByDatePlate",
-                "c": "ZhiShuRanking",
+                "a": "GetInterviewsByDateZS",
+                "c": "StockLineData",
                 "DStart": d_start,
                 "DEnd": d_end,
-                "Type": "1",
+                "Type": "9",
                 "Order": "1",
                 "Index": str(page * page_size),
                 "st": str(page_size),
-                "apiv": "w44",
+                "apiv": "w32",
                 "PhoneOSNew": "2",
             }
             try:
@@ -175,29 +213,32 @@ def fetch_5d_range_strength(base_date_str, days=5):
                 url_failed = True
                 break
 
-            rows = _extract_list(data)
+            rows = _extract_rows(data)
             if not rows:
                 break
 
             for r in rows:
-                # 正确解析：索引 [0]=代码, [1]=板块名称, [11]=区间强度
+                # 正确字段：r[0]=代码，r[1]=板块名称，r[11]=区间强度
                 if isinstance(r, (list, tuple)) and len(r) >= 12:
                     code = _clean(r[0])
                     name = _clean(r[1])
-                    strength = _to_float(r[11]) # 关键：取索引11
+                    strength = _to_float(r[11])
                     if name and not np.isnan(strength):
                         all_rows.append([code, name, strength])
 
-            if len(rows) < page_size or len(all_rows) >= 500:
+            if len(rows) < page_size or len(all_rows) >= 800:
                 break
             page += 1
 
         if all_rows and not url_failed:
-            df = pd.DataFrame(all_rows, columns=["code", "name", "range_strength"])
-            df = df[df["name"] != ""].drop_duplicates(subset=["name"])
-            return df.sort_values("range_strength", ascending=False).reset_index(drop=True)
+            break
 
-    return pd.DataFrame(columns=["code", "name", "range_strength"])
+    if not all_rows:
+        return pd.DataFrame(columns=["code", "name", "range_strength"])
+
+    df = pd.DataFrame(all_rows, columns=["code", "name", "range_strength"])
+    df = df[df["name"] != ""].drop_duplicates(subset=["name"])
+    return df.sort_values("range_strength", ascending=False).reset_index(drop=True)
 
 # ==================== 页面与拉取 ====================
 if "base_date" not in st.session_state:
@@ -209,6 +250,7 @@ with st.sidebar:
     st.subheader("📅 日期")
     base_date = st.text_input("基准交易日", value=st.session_state.base_date)
     prev_date = st.text_input("上一交易日", value=st.session_state.prev_date)
+
     if st.button("🔄 重新拉取", use_container_width=True):
         st.cache_data.clear()
         st.session_state.base_date = get_latest_date()
@@ -231,24 +273,44 @@ st.sidebar.caption(
 )
 
 # ==================== 表1：今日日内强度前10 ====================
-today_top10 = df_today_all.sort_values("strength", ascending=False).head(10).reset_index(drop=True) if api_today_ok else pd.DataFrame(columns=["code", "name", "strength"])
-prev_map = dict(zip(df_prev_all["name"], df_prev_all["strength"])) if not df_prev_all.empty else {}
+today_top10 = (
+    df_today_all.sort_values("strength", ascending=False).head(10).reset_index(drop=True)
+    if api_today_ok else
+    pd.DataFrame(columns=["code", "name", "strength"])
+)
+prev_map = (
+    dict(zip(df_prev_all["name"], df_prev_all["strength"]))
+    if not df_prev_all.empty else {}
+)
 
-today_raw = pd.DataFrame({
-    "代码": today_top10["code"] if not today_top10.empty else pd.Series(dtype=str),
-    "板块名称": today_top10["name"] if not today_top10.empty else pd.Series(dtype=str),
-    "今日日内强度": today_top10["strength"] if not today_top10.empty else pd.Series(dtype=float),
-    "昨日日内强度": today_top10["name"].map(prev_map) if not today_top10.empty else pd.Series(dtype=float),
-})
+if api_today_ok and not today_top10.empty:
+    today_raw = pd.DataFrame({
+        "代码": today_top10["code"],
+        "板块名称": today_top10["name"],
+        "今日日内强度": today_top10["strength"],
+        "昨日日内强度": today_top10["name"].map(prev_map),
+    })
+else:
+    today_raw = pd.DataFrame(columns=["代码", "板块名称", "今日日内强度", "昨日日内强度"])
+
 today_init = _pad_df(today_raw, ["代码", "板块名称", "今日日内强度", "昨日日内强度"], n=10)
 
-# ==================== 表2：5日区间强度前10（独立表） ====================
-five_top10 = df_5d_all.sort_values("range_strength", ascending=False).head(10).reset_index(drop=True) if api_5d_ok else pd.DataFrame(columns=["code", "name", "range_strength"])
-five_raw = pd.DataFrame({
-    "代码": five_top10["code"] if not five_top10.empty else pd.Series(dtype=str),
-    "板块名称": five_top10["name"] if not five_top10.empty else pd.Series(dtype=str),
-    "5日区间强度": five_top10["range_strength"] if not five_top10.empty else pd.Series(dtype=float),
-})
+# ==================== 表2：5日区间强度前10 ====================
+five_top10 = (
+    df_5d_all.sort_values("range_strength", ascending=False).head(10).reset_index(drop=True)
+    if api_5d_ok else
+    pd.DataFrame(columns=["code", "name", "range_strength"])
+)
+
+if api_5d_ok and not five_top10.empty:
+    five_raw = pd.DataFrame({
+        "代码": five_top10["code"],
+        "板块名称": five_top10["name"],
+        "5日区间强度": five_top10["range_strength"],
+    })
+else:
+    five_raw = pd.DataFrame(columns=["代码", "板块名称", "5日区间强度"])
+
 five_init = _pad_df(five_raw, ["代码", "板块名称", "5日区间强度"], n=10)
 
 load_key = f"{base_date}|{prev_date}"
@@ -266,13 +328,14 @@ if not api_5d_ok:
 st.subheader("① 表1：今日概念板块日内强度前10（可修改昨日强度/增删行）")
 edited_today = st.data_editor(
     st.session_state["today_df"],
-    num_rows="dynamic", use_container_width=True,
+    num_rows="dynamic",
+    use_container_width=True,
     key=f"ed_today_{load_key}",
     column_config={
         "代码": st.column_config.TextColumn("代码"),
         "板块名称": st.column_config.TextColumn("板块名称"),
-        "今日日内强度": st.column_config.NumberColumn("今日日内强度", step=1),
-        "昨日日内强度": st.column_config.NumberColumn("昨日日内强度", step=1),
+        "今日日内强度": st.column_config.NumberColumn("今日日内强度", step=1, format="%.0f"),
+        "昨日日内强度": st.column_config.NumberColumn("昨日日内强度", step=1, format="%.0f"),
     },
     hide_index=True,
 )
@@ -282,12 +345,13 @@ st.subheader("② 表2：5日概念板块区间强度前10（独立表，可增�
 st.caption("与表1独立，不必一一对应。数值来源：开盘啦多日统计→5日区间强度。")
 edited_five = st.data_editor(
     st.session_state["five_df"],
-    num_rows="dynamic", use_container_width=True,
+    num_rows="dynamic",
+    use_container_width=True,
     key=f"ed_five_{load_key}",
     column_config={
         "代码": st.column_config.TextColumn("代码"),
         "板块名称": st.column_config.TextColumn("板块名称"),
-        "5日区间强度": st.column_config.NumberColumn("5日区间强度", step=1),
+        "5日区间强度": st.column_config.NumberColumn("5日区间强度", step=1, format="%.0f"),
     },
     hide_index=True,
 )
@@ -322,6 +386,7 @@ else:
 
 map_5d = dict(zip(df_f["板块名称"], df_f["5日区间强度"])) if not df_f.empty else {}
 rank_5d = dict(zip(df_f["板块名称"], df_f["5日排名"])) if not df_f.empty else {}
+
 df_t["5日区间强度"] = df_t["板块名称"].map(map_5d)
 df_t["5日排名"] = df_t["板块名称"].map(rank_5d)
 
@@ -341,10 +406,16 @@ cond_rank = df_t["今日排名"] <= 10
 cond_today = df_t["今日日内强度"] > min_today
 cond_diff = (df_t["差值"] > min_diff) & (df_t["差值"] < max_diff)
 cond_5d_val = df_t["5日区间强度"] > min_5d
-cond_5d_gt = (df_t["5日区间强度"] > threshold_5d_10) if pd.notna(threshold_5d_10) else (df_t["5日排名"] <= 10)
-cond_has = df_t["昨日日内强度"].notna() & df_t["5日区间强度"].notna()
 
-df_t["重点关注"] = cond_rank & cond_today & cond_diff & cond_5d_val & cond_5d_gt & cond_has
+if pd.notna(threshold_5d_10):
+    cond_5d_gt = df_t["5日区间强度"] > threshold_5d_10
+else:
+    cond_5d_gt = df_t["5日排名"] <= 10
+
+cond_has = df_t["昨日日内强度"].notna() & df_t["5日区间强度"].notna()
+df_t["重点关注"] = (
+    cond_rank & cond_today & cond_diff & cond_5d_val & cond_5d_gt & cond_has
+)
 
 st.subheader("④ 结果表（黄底红字加粗 = 全部条件满足）")
 if pd.notna(threshold_5d_10):
@@ -352,7 +423,10 @@ if pd.notna(threshold_5d_10):
 else:
     st.caption("表2不足10行，5日“大于前10”按5日排名<=10判断。")
 
-display_cols = ["今日排名", "板块名称", "今日日内强度", "昨日日内强度", "差值", "5日区间强度", "5日排名", "重点关注"]
+display_cols = [
+    "今日排名", "板块名称", "今日日内强度", "昨日日内强度",
+    "差值", "5日区间强度", "5日排名", "重点关注"
+]
 out = df_t[display_cols].sort_values("今日日内强度", ascending=False).reset_index(drop=True)
 
 def highlight_row(row):
@@ -361,8 +435,11 @@ def highlight_row(row):
     return [""] * len(row)
 
 styled = out.style.apply(highlight_row, axis=1).format({
-    "今日日内强度": "{:.0f}", "昨日日内强度": "{:.0f}",
-    "差值": "{:+.0f}", "5日区间强度": "{:.0f}", "5日排名": "{:.0f}",
+    "今日日内强度": "{:.0f}",
+    "昨日日内强度": "{:.0f}",
+    "差值": "{:+.0f}",
+    "5日区间强度": "{:.0f}",
+    "5日排名": "{:.0f}",
 }, na_rep="—")
 
 st.dataframe(styled, use_container_width=True, hide_index=True)
@@ -374,4 +451,9 @@ if not focus.empty:
 else:
     st.info("暂无同时满足全部条件的板块（确保表1昨日强度、表2对应5日区间强度已填全，且差值在550~6500之间）。")
 
-st.download_button("⬇️ 下载结果CSV", out.to_csv(index=False).encode("utf-8-sig"), f"开盘啦筛选_{base_date}.csv", "text/csv")
+st.download_button(
+    "⬇️ 下载结果CSV",
+    out.to_csv(index=False).encode("utf-8-sig"),
+    f"开盘啦筛选_{base_date}.csv",
+    "text/csv",
+)
