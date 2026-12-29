@@ -243,6 +243,56 @@ def fetch_5d_range_strength(base_date_str, days=5):
     return df.sort_values("range_strength", ascending=False).reset_index(drop=True)
 
 
+# ==================== 短期主题板块统计 ====================
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_short_term_themes(base_date_str, lookback_days=10, top_n=10, min_appearances=3):
+    """统计最近 lookback_days 个有效交易日内，每日日内强度前 top_n 的出现次数。
+
+    仅作参考统计，不参与重点板块/重点股票筛选。
+    """
+    counts = {}
+    names = {}
+    dates = {}
+    used_dates = []
+    cur = datetime.strptime(base_date_str, "%Y-%m-%d").date()
+    for _ in range(45):
+        if cur.weekday() < 5:
+            ds = cur.strftime("%Y-%m-%d")
+            df = fetch_intraday_strength(ds, page_size=20, max_pages=1)
+            if not df.empty and float(df["strength"].fillna(0).max()) > 0:
+                top = df.sort_values("strength", ascending=False).head(int(top_n))
+                used_dates.append(ds)
+                for _, row in top.iterrows():
+                    code = str(row["code"])
+                    counts[code] = counts.get(code, 0) + 1
+                    names.setdefault(code, str(row["name"]))
+                    dates.setdefault(code, []).append(ds)
+                if len(used_dates) >= int(lookback_days):
+                    break
+        cur -= timedelta(days=1)
+
+    rows = []
+    for code, count in counts.items():
+        if count >= int(min_appearances):
+            rows.append({
+                "代码": code,
+                "板块名称": names.get(code, ""),
+                "近10日出现次数": int(count),
+                "出现日期": "、".join(sorted(dates.get(code, []))),
+            })
+    rows.sort(key=lambda x: (-x["近10日出现次数"], x["代码"]))
+    df = pd.DataFrame(rows, columns=["代码", "板块名称", "近10日出现次数", "出现日期"])
+    meta = {
+        "lookback_days": int(lookback_days),
+        "top_n": int(top_n),
+        "min_appearances": int(min_appearances),
+        "days_used": len(used_dates),
+        "dates_used": sorted(used_dates),
+        "complete": len(used_dates) >= int(lookback_days),
+    }
+    return df, meta
+
+
 # ==================== 页面与拉取 ====================
 if "base_date" not in st.session_state:
     st.session_state.base_date = get_latest_date()
@@ -499,5 +549,34 @@ st.download_button(
     f"开盘啦筛选_{base_date}.csv",
     "text/csv",
 )
+
+st.subheader("⑤ 短期主题板块（近10日参考，不作为选股重点板块）")
+st.caption(
+    "统计近10个有效交易日内，每日日内强度前10中同一概念板块出现的次数；"
+    "出现次数≥3次单独列出，仅作为参考依据，不参与重点板块/重点股票筛选。"
+)
+short_min = st.number_input(
+    "短期主题：近10日出现次数 ≥", min_value=1, max_value=10, value=3, step=1, key="short_min_appear"
+)
+try:
+    with st.spinner("正在统计近10日短期主题板块..."):
+        short_df, short_meta = fetch_short_term_themes(
+            base_date, lookback_days=10, top_n=10, min_appearances=int(short_min)
+        )
+    if short_meta.get("days_used", 0) < 10:
+        st.caption(f"提示：仅统计到 {short_meta.get('days_used', 0)} 个有效交易日的数据。")
+    if short_df.empty:
+        st.info("近10个交易日内没有出现次数达到门槛的短期主题板块。")
+    else:
+        st.dataframe(short_df, use_container_width=True, hide_index=True)
+        st.download_button(
+            "⬇️ 下载短期主题CSV",
+            short_df.to_csv(index=False).encode("utf-8-sig"),
+            f"开盘啦短期主题_{base_date}.csv",
+            "text/csv",
+            key="dl_short_themes",
+        )
+except Exception as exc:
+    st.warning(f"短期主题板块统计暂不可用：{exc}")
 
 st.caption("数据来源：开盘啦 APP 板块强度/5日区间强度接口。仅作盘中候选池筛选，不构成交易建议。")
