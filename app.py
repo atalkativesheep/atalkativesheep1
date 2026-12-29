@@ -449,13 +449,15 @@ with c3:
 with c4:
     max_diff = st.number_input("原规则：差值 <", value=6350, step=50)
 
-a1, a2, a3 = st.columns(3)
+a1, a2, a3, a4 = st.columns(4)
 with a1:
     alt_min_strength = st.number_input("新增规则：昨日/今日强度均 >", value=2000, step=100)
 with a2:
     alt_max_strength = st.number_input("新增规则：昨日/今日强度均 <", value=5500, step=100)
 with a3:
     alt_max_diff = st.number_input("新增规则：差值 <", value=1000, step=50)
+with a4:
+    alt_prev_tolerance = st.number_input("新增规则：今日强度 ≥ 昨日强度 -", value=250, step=50)
 
 has_required = df_t["昨日日内强度"].notna() & df_t["5日区间强度"].notna()
 cond_rank = df_t["今日排名"] <= top_n
@@ -478,7 +480,7 @@ rule_primary = (
     & has_required
 )
 
-# 新增规则：昨日/今日强度均在(2000,5500)，今日>=昨日，差值<1000，
+# 新增规则：昨日/今日强度均在(2000,5500)，今日>=昨日-250，差值<1000，
 # 今日5日区间强度>5000且>=第10名门槛。
 rule_alt = (
     cond_rank
@@ -486,7 +488,7 @@ rule_alt = (
     & (df_t["今日日内强度"] < alt_max_strength)
     & (df_t["昨日日内强度"] > alt_min_strength)
     & (df_t["昨日日内强度"] < alt_max_strength)
-    & (df_t["今日日内强度"] >= df_t["昨日日内强度"])
+    & (df_t["今日日内强度"] >= df_t["昨日日内强度"] - alt_prev_tolerance)
     & (df_t["差值"] < alt_max_diff)
     & (df_t["5日区间强度"] > min_5d)
     & cond_5d_ge
