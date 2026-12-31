@@ -318,15 +318,16 @@ THS_CANONICAL_THEMES = {
     "网络安全": "量子科技/网络安全",
     "量子科技/网络安全": "量子科技/网络安全",
     "房地产": "地产产业链",
+    "小金属": "稀土",
 }
-THS_OCR_FIXES = {"据要素": "数据要素", "Al安全": "AI安全"}
+THS_OCR_FIXES = {"据要素": "数据要素", "Al安全": "AI安全", "字头": "中字头"}
 THS_IGNORE_SECTIONS = {"公告", "公告相关", "其他概念", "其他"}
 THS_KNOWN_THEMES = {
     "机器人", "算力/半导体产业链", "大消费", "AI安全/AI应用", "化工",
     "光通信", "汽车产业链", "端侧AI", "半导体/PCB", "海南自贸区", "电力",
     "AI应用", "医药", "地产产业链", "并购重组", "核电", "量子科技/网络安全",
     "锂电池", "光伏", "军工", "名称炒作", "数据要素", "核聚变", "水产", "环保",
-    "稀土", "造纸",
+    "稀土", "造纸", "中字头",
 }
 _THS_OCR_ENGINE = None
 
@@ -455,7 +456,13 @@ def _ths_heading_bands(arr):
         start = prev = r
     if prev - start >= 8:
         bands.append((start, prev))
-    return bands
+    merged = []
+    for start, end in bands:
+        if merged and start - merged[-1][1] <= 4:
+            merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def _ths_norm_section(line):
@@ -758,14 +765,14 @@ df_t["5日排名"] = df_t["板块名称"].map(rank_5d)
 
 # ==================== 筛选门槛与标注 ====================
 st.subheader("③ 筛选门槛与重点标注")
-st.caption("满足“原规则”或“新增规则”任意一组即标为重点；两组互不要求同时满足。")
+st.caption("满足“原规则”“新增规则”“回落规则”任意一组即标为重点；三组互不要求同时满足。")
 top_n = 10
 
 c1, c2, c3, c4 = st.columns(4)
 with c1:
     min_today = st.number_input("原规则：今日日内强度 >", value=1500, step=100)
 with c2:
-    min_5d = st.number_input("5日区间强度 >（两规则共用）", value=5000, step=100)
+    min_5d = st.number_input("5日区间强度 >（原规则/新增规则共用）", value=5000, step=100)
 with c3:
     min_diff = st.number_input("原规则：差值 >", value=550, step=50)
 with c4:
@@ -780,6 +787,19 @@ with a3:
     alt_max_diff = st.number_input("新增规则：差值 <", value=1000, step=50)
 with a4:
     alt_prev_tolerance = st.number_input("新增规则：今日强度 ≥ 昨日强度 -", value=250, step=50)
+
+h1, h2, h3, h4 = st.columns(4)
+with h1:
+    high_prev_min = st.number_input("回落规则：昨日强度 >", value=10000, step=500)
+with h2:
+    high_prev_today_min = st.number_input("回落规则：今日强度 >", value=3800, step=100)
+with h3:
+    high_prev_5d_min = st.number_input("回落规则：5日区间强度 >", value=20000, step=500)
+with h4:
+    high_prev_5d_top_n = st.number_input(
+        "回落规则：5日排名 ≤", min_value=1, max_value=10, value=5, step=1
+    )
+st.caption("回落规则另要求：今日强度 < 昨日强度；今日日内排名 ≤ 10。")
 
 has_required = df_t["昨日日内强度"].notna() & df_t["5日区间强度"].notna()
 cond_rank = df_t["今日排名"] <= top_n
@@ -817,13 +837,33 @@ rule_alt = (
     & has_required
 )
 
+# 回落规则：昨日强度 > 10000，今日强度 > 3800 且低于昨日，今日排名前10，
+# 5日区间强度 > 20000 且5日排名前5。
+rule_high_prev = (
+    cond_rank
+    & (df_t["昨日日内强度"] > high_prev_min)
+    & (df_t["今日日内强度"] > high_prev_today_min)
+    & (df_t["今日日内强度"] < df_t["昨日日内强度"])
+    & (df_t["5日区间强度"] > high_prev_5d_min)
+    & (df_t["5日排名"] <= high_prev_5d_top_n)
+    & has_required
+)
+
 df_t["原规则通过"] = rule_primary.fillna(False).astype(bool)
 df_t["新增规则通过"] = rule_alt.fillna(False).astype(bool)
-df_t["重点关注"] = df_t["原规则通过"] | df_t["新增规则通过"]
-df_t["命中规则"] = np.select(
-    [df_t["原规则通过"] & df_t["新增规则通过"], df_t["原规则通过"], df_t["新增规则通过"]],
-    ["原规则+新增规则", "原规则", "新增规则"],
-    default="",
+df_t["回落规则通过"] = rule_high_prev.fillna(False).astype(bool)
+df_t["重点关注"] = (
+    df_t["原规则通过"] | df_t["新增规则通过"] | df_t["回落规则通过"]
+)
+df_t["命中规则"] = df_t.apply(
+    lambda row: "+".join(
+        label for key, label in [
+            ("原规则通过", "原规则"),
+            ("新增规则通过", "新增规则"),
+            ("回落规则通过", "回落规则"),
+        ] if bool(row[key])
+    ),
+    axis=1,
 )
 
 st.subheader("④ 结果表（黄底红字加粗 = 全部重点关注）")
@@ -837,7 +877,7 @@ else:
 
 display_cols = [
     "今日排名", "板块名称", "今日日内强度", "昨日日内强度",
-    "差值", "5日区间强度", "5日排名", "重点关注", "命中规则",
+    "差值", "5日区间强度", "5日排名", "回落规则通过", "重点关注", "命中规则",
 ]
 out = df_t[display_cols].sort_values("今日日内强度", ascending=False).reset_index(drop=True)
 
